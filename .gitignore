@@ -1,0 +1,32 @@
+# Local tool config
+.claude/
+
+# Quartus generated/build output
+output_files/
+qdb/
+dni/
+tmp-clearbox/
+db/
+incremental_db/
+greybox_tmp/
+*.qdb
+*.rpt
+*.summary
+*.smsg
+*.done
+*.pin
+*.sof
+*.pof
+*.jam
+*.jbc
+*.jic
+*.rbf
+*.ekp
+
+# Quartus temp/lock/log
+*.qws.bak
+*.stp.bak
+*~
+*.bak
+*.log
+*.htm
