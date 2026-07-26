@@ -30,3 +30,6 @@ greybox_tmp/
 *.bak
 *.log
 *.htm
+
+# Simulation waveform dumps
+simulation/*.vcd
