@@ -19,9 +19,26 @@
 //   - whether the real PLL survives a write
 // A parameter=1 pass here is NOT authorisation to program a board.
 //
+// CLOCK DISCIPLINE  (why posedge / negedge is chosen where it is)
+// ---------------------------------------------------------------
+// The DUT and the harness both sample on posedge clk.  Therefore:
+//   * every stimulus written into the harness is driven on
+//     NEGEDGE, half a cycle before it is sampled.  Driving on
+//     posedge would place the write and the sample in the same
+//     timestep and the outcome would depend on the simulator's
+//     process ordering, not on the design.
+//   * every observation of a DUT register is taken AFTER a
+//     posedge, using an explicit #1, so that the non-blocking
+//     update of that register has already been committed.
+// Neither rule is cosmetic: the previous revision of TEST E set
+// mock_error_req from the testbench and cleared it one posedge
+// later, which raced against the harness sampling the same field
+// on that edge.  The harness now consumes its own one-shot
+// request, so that race no longer exists.
+//
 // Build variant is selected at compile time:
-//   iverilog -DARM_WRITE=0   -> tests A..F  (read-only build)
-//   iverilog -DARM_WRITE=1   -> tests G..J  (no-op write build)
+//   iverilog -DARM_WRITE=0   -> read-only build tests
+//   iverilog -DARM_WRITE=1   -> no-op write build tests
 // ============================================================
 
 `ifndef ARM_WRITE
@@ -34,8 +51,17 @@ module tb_iopll_clean_top;
 
     // FSM state encoding, in declaration order in the RTL typedef.
     localparam [3:0] S_BOOT              = 4'd0;
+    localparam [3:0] S_ENABLE_START      = 4'd1;
+    localparam [3:0] S_ENABLE_WAIT       = 4'd2;
+    localparam [3:0] S_READ_GOLDEN_START = 4'd3;
+    localparam [3:0] S_READ_GOLDEN_WAIT  = 4'd4;
+    localparam [3:0] S_VERIFY_READ_START = 4'd5;
+    localparam [3:0] S_VERIFY_READ_WAIT  = 4'd6;
     localparam [3:0] S_VERIFY_GOLDEN     = 4'd7;
     localparam [3:0] S_WRITE_SAME_START  = 4'd8;
+    localparam [3:0] S_WRITE_SAME_WAIT   = 4'd9;
+    localparam [3:0] S_READBACK_START    = 4'd10;
+    localparam [3:0] S_READBACK_WAIT     = 4'd11;
     localparam [3:0] S_COMPARE           = 4'd12;
     localparam [3:0] S_COMPLETE          = 4'd13;
     localparam [3:0] S_ERROR             = 4'd14;
@@ -50,9 +76,19 @@ module tb_iopll_clean_top;
     localparam [2:0] E_READ_UNSTABLE     = 3'd6;
     localparam [2:0] E_BUS_PROTOCOL      = 3'd7;
 
+    // Mirrors the RTL localparam of the same name.
+    localparam [11:0] TIMEOUT_LIMIT = 12'd4095;
+
     integer pass_count = 0;
     integer fail_count = 0;
 
+    // ------------------------------------------------------------
+    // check() is this testbench's assertion primitive: a condition
+    // that must hold at the moment it is evaluated.  A failure is
+    // recorded with the expected value, the actual value and the
+    // simulation time, and the run is failed at the end via $fatal
+    // so that the shell sees a non-zero exit status.
+    // ------------------------------------------------------------
     task automatic check(
         input string test_name,
         input string what,
@@ -84,19 +120,86 @@ module tb_iopll_clean_top;
         .CLOCK_50 (clk)
     );
 
-    // ---------------- harness control ----------------
+    // ============================================================
+    // GLOBAL MONITORS
+    //
+    // These run for the whole simulation, across every test, and
+    // are never cleared.  They are the standing guarantees of the
+    // build, as opposed to the per-test checks below.
+    // ============================================================
+
+    integer c0_write_violations   = 0;
+    integer cmd_start_after_error = 0;
+    integer monitor_cycles        = 0;
+
+    always @(posedge clk) begin
+        #1;
+        monitor_cycles = monitor_cycles + 1;
+
+        // ---- parameter=0: address 0x05C must never be written ----
+        //
+        // Two independent conditions are watched, because a write
+        // could in principle be set up on the command interface and
+        // never issued, or issued without the command interface
+        // showing it.  Neither is permitted.
+        //
+        // The enable write to 0x010 is untouched by this monitor:
+        // only address 0x05C trips it.
+        if (!ARM) begin
+            if (dut.cmd_write === 1'b1 && dut.cmd_address === 9'h05C) begin
+                if (c0_write_violations == 0) begin
+                    fail_count = fail_count + 1;
+                    $display("  [FAIL] GLOBAL : forbidden C0 write SET UP on the command interface");
+                    $display("         expected = cmd_write=1 with cmd_address=0x05C never occurs");
+                    $display("         actual   = cmd_write=1, cmd_address=0x%03h, seq_state=%0d",
+                             dut.cmd_address, dut.seq_state);
+                    $display("         time     = %0t", $time);
+                end
+                c0_write_violations = c0_write_violations + 1;
+            end
+
+            if (dut.u_hvio_avl_master.core_avl_write === 1'b1 &&
+                dut.u_hvio_avl_master.core_avl_address === 9'h05C) begin
+                if (c0_write_violations == 0) begin
+                    fail_count = fail_count + 1;
+                    $display("  [FAIL] GLOBAL : forbidden C0 write ISSUED on the bus");
+                    $display("         expected = core_avl_write=1 with address 0x05C never occurs");
+                    $display("         actual   = core_avl_write=1, address=0x%03h, seq_state=%0d",
+                             dut.u_hvio_avl_master.core_avl_address, dut.seq_state);
+                    $display("         time     = %0t", $time);
+                end
+                c0_write_violations = c0_write_violations + 1;
+            end
+        end
+
+        // ---- no new transaction may be launched from SEQ_ERROR ----
+        if (dut.seq_state === S_ERROR && dut.cmd_start === 1'b1) begin
+            cmd_start_after_error = cmd_start_after_error + 1;
+        end
+    end
+
+    // ============================================================
+    // HARNESS CONTROL
+    // Every task below drives the harness on negedge.
+    // ============================================================
+
     task automatic harness_reset;
         begin
+            @(negedge clk);
             dut.u_reset_release_core.mock_ninit_done = 1'b1;
             dut.u_iopll_core.mock_locked             = 1'b0;
             dut.u_hvio_avl_master.mock_stall         = 1'b0;
             dut.u_hvio_avl_master.mock_error_req     = 1'b0;
             dut.u_hvio_avl_master.mock_latency       = 15;
-            dut.u_hvio_avl_master.rd_index           = 0;
             dut.u_hvio_avl_master.wr_count_05c       = 0;
+            dut.u_hvio_avl_master.cmd_count          = 0;
+            dut.u_hvio_avl_master.cmd_starts         = 0;
+            dut.u_hvio_avl_master.cmd_rejected       = 0;
             repeat (4) @(posedge clk);
+            @(negedge clk);
             dut.u_reset_release_core.mock_ninit_done = 1'b0;
             repeat (4) @(posedge clk);
+            #1;
         end
     endtask
 
@@ -105,16 +208,64 @@ module tb_iopll_clean_top;
         input logic [31:0] r1,
         input logic [31:0] r2
     );
+        integer k;
         begin
+            @(negedge clk);
             dut.u_hvio_avl_master.mock_rdata_q[0] = r0;
             dut.u_hvio_avl_master.mock_rdata_q[1] = r1;
             dut.u_hvio_avl_master.mock_rdata_q[2] = r2;
+            // Entries beyond the third are only reached if a test
+            // restarts a sequence without a reset; hold the last
+            // value so such a run stays deterministic.
+            for (k = 3; k < 8; k = k + 1)
+                dut.u_hvio_avl_master.mock_rdata_q[k] = r2;
+        end
+    endtask
+
+    task automatic set_reads_all(input logic [31:0] v);
+        begin
+            set_reads(v, v, v);
         end
     endtask
 
     task automatic go_locked;
         begin
+            @(negedge clk);
             dut.u_iopll_core.mock_locked = 1'b1;
+        end
+    endtask
+
+    task automatic set_stall(input logic v);
+        begin
+            @(negedge clk);
+            dut.u_hvio_avl_master.mock_stall = v;
+        end
+    endtask
+
+    // Advance until the FSM reaches `st`.  Only reports on failure,
+    // so that the pass count reflects deliberate assertions rather
+    // than every intermediate transition.
+    task automatic wait_state(
+        input string  tname,
+        input [3:0]   st,
+        input string  sname,
+        input integer max_cycles
+    );
+        integer n;
+        begin
+            n = 0;
+            while (dut.seq_state !== st && n < max_cycles) begin
+                @(posedge clk);
+                #1;
+                n = n + 1;
+            end
+            if (dut.seq_state !== st) begin
+                fail_count = fail_count + 1;
+                $display("  [FAIL] %s : never reached %s", tname, sname);
+                $display("         expected = %s", sname);
+                $display("         actual   = state %0d after %0d cycles", dut.seq_state, n);
+                $display("         time     = %0t", $time);
+            end
         end
     endtask
 
@@ -132,6 +283,234 @@ module tb_iopll_clean_top;
             #1;
         end
     endtask
+
+    // Bring the FSM to WAIT state `st` and hold its transaction
+    // there indefinitely, so the state can be probed for as long as
+    // the test needs.  The 20 stalled cycles put the harness
+    // transaction counter past mock_latency, which is what allows
+    // done_at_timeout_value() to place done on an exact edge.
+    task automatic arm_wait_state(
+        input string test_name,
+        input [3:0]  st,
+        input string sname
+    );
+        begin
+            harness_reset();
+            set_reads_all(32'h0080_0D01);
+            go_locked();
+            wait_state(test_name, st, sname, 4000);
+            set_stall(1'b1);
+            repeat (20) @(posedge clk);
+            #1;
+        end
+    endtask
+
+    // ============================================================
+    // BOUNDARY INJECTION HELPERS
+    // ============================================================
+
+    // Place avl_done on exactly the posedge at which the FSM reads
+    // timeout_counter == tval.
+    //
+    // Sequencing, and why each edge is the one it is:
+    //   negedge : clear mock_stall.  The harness samples controls on
+    //             posedge, so the clear is stable before it is seen.
+    //   posedge N : the harness registers done=1.  done is therefore
+    //             high across the interval (N, N+1].
+    //   negedge between N and N+1 : force timeout_counter.  Forcing
+    //             any earlier would let the FSM read the forced
+    //             value on edge N, while done was still low, and it
+    //             would take the timeout branch before the boundary
+    //             case could be observed at all.
+    //   posedge N+1 : the FSM samples done=1 together with the
+    //             forced counter value.  This is the edge under test.
+    // Static, module-level: Icarus rejects an automatically
+    // allocated task argument as the right-hand side of a
+    // procedural force, so the value is staged here first.
+    logic [11:0] forced_timeout_value;
+
+    task automatic done_at_timeout_value(input [11:0] tval);
+        begin
+            @(negedge clk);
+            dut.u_hvio_avl_master.mock_stall = 1'b0;
+
+            @(posedge clk);              // N   : harness registers done
+
+            @(negedge clk);              // between N and N+1
+            forced_timeout_value = tval;
+            force dut.timeout_counter = forced_timeout_value;
+
+            @(posedge clk);              // N+1 : FSM sees done AND tval
+            #1;
+            release dut.timeout_counter;
+        end
+    endtask
+
+    // Drive the shared timeout counter to one below the limit and
+    // let the design count the remainder itself.
+    //
+    // This exercises the real comparison against TIMEOUT_LIMIT
+    // without simulating 4095 idle cycles in every state.  It does
+    // NOT prove the counter can reach the limit unaided, so TEST C
+    // still performs one un-forced, full-length timeout.
+    task automatic fast_forward_to_timeout;
+        begin
+            @(negedge clk);
+            force dut.timeout_counter = TIMEOUT_LIMIT - 12'd1;
+            @(posedge clk);
+            #1;
+            release dut.timeout_counter;   // counter now holds LIMIT-1
+            @(posedge clk);
+            #1;                            // counter -> LIMIT
+            @(posedge clk);
+            #1;                            // FSM sees LIMIT with !done
+        end
+    endtask
+
+    // One-shot bus error.  The harness consumes the request itself,
+    // so exactly one avl_error cycle is produced.
+    task automatic inject_bus_error;
+        begin
+            @(negedge clk);
+            dut.u_hvio_avl_master.mock_error_req = 1'b1;
+            @(posedge clk);       // harness registers error=1
+            @(posedge clk);       // FSM samples it
+            #1;
+        end
+    endtask
+
+    // Present avl_done and avl_error on the SAME clock.  Both are
+    // registered by the harness on the same posedge, so the FSM
+    // sees both asserted on the following edge.
+    task automatic inject_done_and_error_together;
+        begin
+            @(negedge clk);
+            dut.u_hvio_avl_master.mock_stall     = 1'b0;
+            dut.u_hvio_avl_master.mock_error_req = 1'b1;
+            @(posedge clk);       // harness registers done=1 and error=1
+            @(posedge clk);       // FSM samples both
+            #1;
+        end
+    endtask
+
+    // Assert reset while the FSM sits in a WAIT state, verify every
+    // reset obligation, then release.  No second reset is applied:
+    // the caller must be able to run a full sequence immediately.
+    task automatic reset_in_wait(
+        input string test_name,
+        input [3:0]  st,
+        input string sname
+    );
+        begin
+            @(negedge clk);
+            // Release the transaction hold at the same time, so that
+            // the post-reset sequence can complete unaided.
+            dut.u_hvio_avl_master.mock_stall         = 1'b0;
+            dut.u_reset_release_core.mock_ninit_done = 1'b1;
+            #1;
+
+            check(test_name, $sformatf("%s: reset returns FSM to SEQ_BOOT", sname),
+                  dut.seq_state === S_BOOT, "SEQ_BOOT (0)",
+                  $sformatf("%0d", dut.seq_state));
+            check(test_name, $sformatf("%s: reset clears sequence_complete", sname),
+                  dut.sequence_complete === 1'b0, "0",
+                  $sformatf("%b", dut.sequence_complete));
+            check(test_name, $sformatf("%s: reset clears sequence_error", sname),
+                  dut.sequence_error === 1'b0, "0",
+                  $sformatf("%b", dut.sequence_error));
+            check(test_name, $sformatf("%s: reset clears error_code", sname),
+                  dut.error_code === E_NONE, "0",
+                  $sformatf("%0d", dut.error_code));
+            check(test_name, $sformatf("%s: reset clears register_enable_done", sname),
+                  dut.register_enable_done === 1'b0, "0",
+                  $sformatf("%b", dut.register_enable_done));
+            check(test_name, $sformatf("%s: reset clears read_stable", sname),
+                  dut.read_stable === 1'b0, "0",
+                  $sformatf("%b", dut.read_stable));
+            check(test_name, $sformatf("%s: reset clears cmd_start", sname),
+                  dut.cmd_start === 1'b0, "0",
+                  $sformatf("%b", dut.cmd_start));
+            // Sticky lock diagnostics are defined by the RTL as
+            // cleared by master_rst_n and by nothing else.
+            check(test_name, $sformatf("%s: reset clears sticky lock_lost", sname),
+                  dut.lock_lost === 1'b0, "0",
+                  $sformatf("%b", dut.lock_lost));
+            check(test_name, $sformatf("%s: reset clears sticky lock_ever_seen", sname),
+                  dut.lock_ever_seen === 1'b0, "0",
+                  $sformatf("%b", dut.lock_ever_seen));
+
+            @(negedge clk);
+            dut.u_reset_release_core.mock_ninit_done = 1'b0;
+            repeat (4) @(posedge clk);
+            #1;
+        end
+    endtask
+
+    // ============================================================
+    // COMMAND SCOREBOARD
+    //
+    // A scoreboard is a record of the transactions the design was
+    // expected to issue, compared against the transactions the
+    // harness actually observed: count, order, direction, address
+    // and payload.  It checks that the sequencer emits the command
+    // stream the current specification calls for.  It says nothing
+    // about whether 0x010, 0x05C or the byte protocol are the
+    // officially correct definitions.
+    // ============================================================
+
+    task automatic expect_cmd(
+        input string  test_name,
+        input integer idx,
+        input logic   exp_write,
+        input [8:0]   exp_addr,
+        input [31:0]  exp_data,
+        input logic   check_data
+    );
+        begin
+            check(test_name,
+                  $sformatf("cmd[%0d] direction is %0s", idx, exp_write ? "WRITE" : "READ"),
+                  dut.u_hvio_avl_master.cmd_log_write[idx] === exp_write,
+                  exp_write ? "write" : "read",
+                  dut.u_hvio_avl_master.cmd_log_write[idx] ? "write" : "read");
+
+            check(test_name,
+                  $sformatf("cmd[%0d] address is 0x%03h", idx, exp_addr),
+                  dut.u_hvio_avl_master.cmd_log_addr[idx] === exp_addr,
+                  $sformatf("0x%03h", exp_addr),
+                  $sformatf("0x%03h", dut.u_hvio_avl_master.cmd_log_addr[idx]));
+
+            if (check_data) begin
+                check(test_name,
+                      $sformatf("cmd[%0d] payload is 32'h%08h", idx, exp_data),
+                      dut.u_hvio_avl_master.cmd_log_data[idx] === exp_data,
+                      $sformatf("32'h%08h", exp_data),
+                      $sformatf("32'h%08h", dut.u_hvio_avl_master.cmd_log_data[idx]));
+            end
+        end
+    endtask
+
+    task automatic check_cmd_accounting(
+        input string  test_name,
+        input integer exp_count
+    );
+        begin
+            check(test_name, $sformatf("scoreboard: exactly %0d commands issued", exp_count),
+                  dut.u_hvio_avl_master.cmd_count === exp_count,
+                  $sformatf("%0d", exp_count),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+            check(test_name, "scoreboard: every cmd_start was accepted exactly once",
+                  dut.u_hvio_avl_master.cmd_starts === dut.u_hvio_avl_master.cmd_count,
+                  $sformatf("cmd_starts == cmd_count == %0d", exp_count),
+                  $sformatf("cmd_starts=%0d, cmd_count=%0d",
+                            dut.u_hvio_avl_master.cmd_starts,
+                            dut.u_hvio_avl_master.cmd_count));
+            check(test_name, "scoreboard: no command offered while master was busy",
+                  dut.u_hvio_avl_master.cmd_rejected === 0, "0",
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_rejected));
+        end
+    endtask
+
+    integer i;
 
     initial begin
         // Separate waveform per build variant so the two runs do
@@ -185,6 +564,24 @@ module tb_iopll_clean_top;
                   dut.write_was_armed === 1'b0, "0",
                   $sformatf("%b", dut.write_was_armed));
 
+            // ---- command scoreboard for the read-only build ----
+            $display("  scoreboard: expected stream is W 0x010=1, R 0x05C, R 0x05C");
+            check_cmd_accounting("TESTA", 3);
+            expect_cmd("TESTA", 0, 1'b1, 9'h010, 32'h0000_0001, 1'b1);
+            expect_cmd("TESTA", 1, 1'b0, 9'h05C, 32'h0000_0000, 1'b0);
+            expect_cmd("TESTA", 2, 1'b0, 9'h05C, 32'h0000_0000, 1'b0);
+
+            // Keep watching well past COMPLETE.  The global monitor
+            // above is live for every one of these cycles.
+            repeat (200) @(posedge clk);
+            #1;
+            check("TESTA", "no further command issued in 200 cycles after COMPLETE",
+                  dut.u_hvio_avl_master.cmd_count === 3, "3",
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+            check("TESTA", "still no 0x05C write 200 cycles after COMPLETE",
+                  c0_write_violations === 0, "0 violations",
+                  $sformatf("%0d", c0_write_violations));
+
             // ==============================================
             // TEST B : two reads disagree
             // ==============================================
@@ -211,14 +608,21 @@ module tb_iopll_clean_top;
                   dut.read_stable === 1'b0, "0",
                   $sformatf("%b", dut.read_stable));
 
+            repeat (200) @(posedge clk);
+            #1;
+            check("TESTB", "no command issued in 200 cycles after SEQ_ERROR",
+                  dut.u_hvio_avl_master.cmd_count === 3, "3 (unchanged)",
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+
             // ==============================================
-            // TEST C : enable timeout
+            // TEST C : enable timeout, FULL LENGTH, no forcing
             // ==============================================
             $display("");
             $display("TEST C : enable transaction never completes");
+            $display("  timeout_counter runs its full 4096-cycle length unaided");
             harness_reset();
-            set_reads(32'h0080_0D01, 32'h0080_0D01, 32'h0000_0000);
-            dut.u_hvio_avl_master.mock_stall = 1'b1;
+            set_reads_all(32'h0080_0D01);
+            set_stall(1'b1);
             go_locked();
             run_until_settled(6000);
 
@@ -233,21 +637,18 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.seq_state));
 
             // ==============================================
-            // TEST D : initial read timeout
+            // TEST D : initial read timeout, state-driven
             // ==============================================
             $display("");
             $display("TEST D : enable succeeds, first read never completes");
-            harness_reset();
-            set_reads(32'h0080_0D01, 32'h0080_0D01, 32'h0000_0000);
-            go_locked();
-            // Let the enable transaction finish, then stall.
-            repeat (40) @(posedge clk);
-            dut.u_hvio_avl_master.mock_stall = 1'b1;
-            run_until_settled(6000);
+            arm_wait_state("TESTD", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
 
             check("TESTD", "register_enable_done = 1 before the stall",
                   dut.register_enable_done === 1'b1, "1",
                   $sformatf("%b", dut.register_enable_done));
+
+            fast_forward_to_timeout();
+
             check("TESTD", "error_code = 2 (initial C0 read timeout)",
                   dut.error_code === E_READ_TIMEOUT, "2",
                   $sformatf("%0d", dut.error_code));
@@ -260,14 +661,8 @@ module tb_iopll_clean_top;
             // ==============================================
             $display("");
             $display("TEST E : avl_error injected mid-sequence");
-            harness_reset();
-            set_reads(32'h0080_0D01, 32'h0080_0D01, 32'h0000_0000);
-            go_locked();
-            repeat (20) @(posedge clk);
-            dut.u_hvio_avl_master.mock_error_req = 1'b1;
-            @(posedge clk);
-            dut.u_hvio_avl_master.mock_error_req = 1'b0;
-            run_until_settled(2000);
+            arm_wait_state("TESTE", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            inject_bus_error();
 
             check("TESTE", "error_code = 7 (bus protocol error)",
                   dut.error_code === E_BUS_PROTOCOL, "7",
@@ -280,6 +675,7 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.seq_state));
 
             repeat (200) @(posedge clk);
+            #1;
             check("TESTE", "SEQ_ERROR is sticky, does not self-continue",
                   dut.seq_state === S_ERROR, "still SEQ_ERROR (14)",
                   $sformatf("%0d", dut.seq_state));
@@ -295,7 +691,7 @@ module tb_iopll_clean_top;
 
             // F1 : never locked
             harness_reset();
-            set_reads(32'h0080_0D01, 32'h0080_0D01, 32'h0000_0000);
+            set_reads_all(32'h0080_0D01);
             repeat (100) @(posedge clk);
             #1;
             check("TESTF", "never locked -> lock_ever_seen = 0",
@@ -316,6 +712,7 @@ module tb_iopll_clean_top;
                   dut.lock_lost === 1'b0, "0",
                   $sformatf("%b", dut.lock_lost));
 
+            @(negedge clk);
             dut.u_iopll_core.mock_locked = 1'b0;
             repeat (20) @(posedge clk);
             #1;
@@ -324,6 +721,7 @@ module tb_iopll_clean_top;
                   $sformatf("%b", dut.lock_lost));
 
             // F3 : lock recovers, lock_lost must stay set
+            @(negedge clk);
             dut.u_iopll_core.mock_locked = 1'b1;
             repeat (50) @(posedge clk);
             #1;
@@ -343,6 +741,252 @@ module tb_iopll_clean_top;
             check("TESTF", "reset clears lock_ever_seen",
                   dut.lock_ever_seen === 1'b0, "0",
                   $sformatf("%b", dut.lock_ever_seen));
+
+            // ==============================================
+            // TEST K : timeout boundary, three cases per state
+            // ==============================================
+            $display("");
+            $display("TEST K : timeout boundary at TIMEOUT_LIMIT = %0d", TIMEOUT_LIMIT);
+            $display("  K1 done one cycle before the limit  -> must succeed");
+            $display("  K2 done on the same cycle as the limit");
+            $display("  K3 done one cycle after SEQ_ERROR   -> must stay in error");
+
+            // ---- K1/K2 on SEQ_ENABLE_WAIT ----
+            arm_wait_state("TESTK", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT - 12'd1);
+            check("TESTK", "ENABLE_WAIT: done at limit-1 completes the transaction",
+                  dut.seq_state === S_READ_GOLDEN_START, "SEQ_READ_GOLDEN_START (3)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTK", "ENABLE_WAIT: done at limit-1 sets register_enable_done",
+                  dut.register_enable_done === 1'b1, "1",
+                  $sformatf("%b", dut.register_enable_done));
+            check("TESTK", "ENABLE_WAIT: done at limit-1 raises no error",
+                  dut.sequence_error === 1'b0, "0",
+                  $sformatf("%b", dut.sequence_error));
+
+            arm_wait_state("TESTK", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT);
+            // rtl/iopll_clean_top.sv:384-393 evaluates `if (avl_done)`
+            // before the timeout comparison, so done wins a tie.  This
+            // records the RTL's actual priority; it is not a claim
+            // that a tie is what real hardware would produce.
+            check("TESTK", "ENABLE_WAIT: done on the limit cycle wins over timeout",
+                  dut.seq_state === S_READ_GOLDEN_START, "SEQ_READ_GOLDEN_START (3)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTK", "ENABLE_WAIT: done on the limit cycle leaves error_code = 0",
+                  dut.error_code === E_NONE, "0",
+                  $sformatf("%0d", dut.error_code));
+
+            // ---- K3 : done arriving after the error is latched ----
+            arm_wait_state("TESTK", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            fast_forward_to_timeout();
+            check("TESTK", "ENABLE_WAIT: timeout latched error_code 1",
+                  dut.error_code === E_ENABLE_TIMEOUT, "1",
+                  $sformatf("%0d", dut.error_code));
+            // The transaction is still held by the harness, so
+            // clearing the stall now delivers a late done.
+            set_stall(1'b0);
+            repeat (3) @(posedge clk);
+            #1;
+            check("TESTK", "ENABLE_WAIT: late done does NOT leave SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTK", "ENABLE_WAIT: late done does NOT clear error_code",
+                  dut.error_code === E_ENABLE_TIMEOUT, "1",
+                  $sformatf("%0d", dut.error_code));
+
+            // ---- K1/K2/K3 on SEQ_READ_GOLDEN_WAIT ----
+            arm_wait_state("TESTK", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT - 12'd1);
+            check("TESTK", "READ_GOLDEN_WAIT: done at limit-1 completes the read",
+                  dut.seq_state === S_VERIFY_READ_START, "SEQ_VERIFY_READ_START (5)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTK", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT);
+            check("TESTK", "READ_GOLDEN_WAIT: done on the limit cycle wins over timeout",
+                  dut.seq_state === S_VERIFY_READ_START, "SEQ_VERIFY_READ_START (5)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTK", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
+            fast_forward_to_timeout();
+            set_stall(1'b0);
+            repeat (3) @(posedge clk);
+            #1;
+            check("TESTK", "READ_GOLDEN_WAIT: late done does NOT leave SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTK", "READ_GOLDEN_WAIT: late done keeps error_code 2",
+                  dut.error_code === E_READ_TIMEOUT, "2",
+                  $sformatf("%0d", dut.error_code));
+
+            // ---- K1/K2/K3 on SEQ_VERIFY_READ_WAIT ----
+            arm_wait_state("TESTK", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT - 12'd1);
+            check("TESTK", "VERIFY_READ_WAIT: done at limit-1 completes the read",
+                  dut.seq_state === S_VERIFY_GOLDEN, "SEQ_VERIFY_GOLDEN (7)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTK", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT);
+            check("TESTK", "VERIFY_READ_WAIT: done on the limit cycle wins over timeout",
+                  dut.seq_state === S_VERIFY_GOLDEN, "SEQ_VERIFY_GOLDEN (7)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTK", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
+            fast_forward_to_timeout();
+            set_stall(1'b0);
+            repeat (3) @(posedge clk);
+            #1;
+            check("TESTK", "VERIFY_READ_WAIT: late done does NOT leave SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTK", "VERIFY_READ_WAIT: late done keeps error_code 2",
+                  dut.error_code === E_READ_TIMEOUT, "2",
+                  $sformatf("%0d", dut.error_code));
+
+            // ==============================================
+            // TEST L : avl_done and avl_error on the same cycle
+            // ==============================================
+            $display("");
+            $display("TEST L : avl_done = 1 and avl_error = 1 on the same cycle");
+            $display("  records the CURRENT RTL priority; it is not a claim");
+            $display("  that real HVIO hardware ever produces both together");
+
+            arm_wait_state("TESTL", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            inject_done_and_error_together();
+
+            // rtl/iopll_clean_top.sv:345-351 tests avl_error outside
+            // and above the state case, so error wins the tie.
+            check("TESTL", "error wins: error_code = 7",
+                  dut.error_code === E_BUS_PROTOCOL, "7",
+                  $sformatf("%0d", dut.error_code));
+            check("TESTL", "error wins: FSM is in SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTL", "error wins: the transaction did NOT complete",
+                  dut.register_enable_done === 1'b0, "0",
+                  $sformatf("%b", dut.register_enable_done));
+            check("TESTL", "sequence_error is set",
+                  dut.sequence_error === 1'b1, "1",
+                  $sformatf("%b", dut.sequence_error));
+
+            i = dut.u_hvio_avl_master.cmd_count;
+            repeat (200) @(posedge clk);
+            #1;
+            check("TESTL", "sequence_error still set after 200 cycles",
+                  dut.sequence_error === 1'b1, "1",
+                  $sformatf("%b", dut.sequence_error));
+            check("TESTL", "no new command issued after the tie",
+                  dut.u_hvio_avl_master.cmd_count === i,
+                  $sformatf("%0d (unchanged)", i),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+
+            // ==============================================
+            // TEST M : reset inside every read-only WAIT state
+            // ==============================================
+            $display("");
+            $display("TEST M : reset asserted inside each WAIT state,");
+            $display("         then one full sequence with NO second reset");
+
+            arm_wait_state("TESTM", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            reset_in_wait("TESTM", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            wait_state("TESTM", S_COMPLETE, "SEQ_COMPLETE", 4000);
+            check("TESTM", "ENABLE_WAIT: full sequence completes after reset release",
+                  dut.sequence_complete === 1'b1 && dut.sequence_error === 1'b0,
+                  "sequence_complete=1, sequence_error=0",
+                  $sformatf("complete=%b error=%b",
+                            dut.sequence_complete, dut.sequence_error));
+
+            arm_wait_state("TESTM", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
+            reset_in_wait("TESTM", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
+            wait_state("TESTM", S_COMPLETE, "SEQ_COMPLETE", 4000);
+            check("TESTM", "READ_GOLDEN_WAIT: full sequence completes after reset release",
+                  dut.sequence_complete === 1'b1 && dut.sequence_error === 1'b0,
+                  "sequence_complete=1, sequence_error=0",
+                  $sformatf("complete=%b error=%b",
+                            dut.sequence_complete, dut.sequence_error));
+
+            arm_wait_state("TESTM", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
+            reset_in_wait("TESTM", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
+            wait_state("TESTM", S_COMPLETE, "SEQ_COMPLETE", 4000);
+            check("TESTM", "VERIFY_READ_WAIT: full sequence completes after reset release",
+                  dut.sequence_complete === 1'b1 && dut.sequence_error === 1'b0,
+                  "sequence_complete=1, sequence_error=0",
+                  $sformatf("complete=%b error=%b",
+                            dut.sequence_complete, dut.sequence_error));
+
+            // ==============================================
+            // TEST N : avl_error in every read-only WAIT state
+            // ==============================================
+            $display("");
+            $display("TEST N : avl_error injected in each WAIT state");
+
+            arm_wait_state("TESTN", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
+            i = dut.u_hvio_avl_master.cmd_count;
+            inject_bus_error();
+            check("TESTN", "ENABLE_WAIT: error_code = 7",
+                  dut.error_code === E_BUS_PROTOCOL, "7",
+                  $sformatf("%0d", dut.error_code));
+            check("TESTN", "ENABLE_WAIT: FSM in SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            repeat (50) @(posedge clk);
+            #1;
+            check("TESTN", "ENABLE_WAIT: no new command after SEQ_ERROR",
+                  dut.u_hvio_avl_master.cmd_count === i,
+                  $sformatf("%0d (unchanged)", i),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+
+            arm_wait_state("TESTN", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
+            i = dut.u_hvio_avl_master.cmd_count;
+            inject_bus_error();
+            check("TESTN", "READ_GOLDEN_WAIT: error_code = 7",
+                  dut.error_code === E_BUS_PROTOCOL, "7",
+                  $sformatf("%0d", dut.error_code));
+            check("TESTN", "READ_GOLDEN_WAIT: FSM in SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            repeat (50) @(posedge clk);
+            #1;
+            check("TESTN", "READ_GOLDEN_WAIT: no new command after SEQ_ERROR",
+                  dut.u_hvio_avl_master.cmd_count === i,
+                  $sformatf("%0d (unchanged)", i),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+
+            arm_wait_state("TESTN", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
+            i = dut.u_hvio_avl_master.cmd_count;
+            inject_bus_error();
+            check("TESTN", "VERIFY_READ_WAIT: error_code = 7",
+                  dut.error_code === E_BUS_PROTOCOL, "7",
+                  $sformatf("%0d", dut.error_code));
+            check("TESTN", "VERIFY_READ_WAIT: FSM in SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            repeat (50) @(posedge clk);
+            #1;
+            check("TESTN", "VERIFY_READ_WAIT: no new command after SEQ_ERROR",
+                  dut.u_hvio_avl_master.cmd_count === i,
+                  $sformatf("%0d (unchanged)", i),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+
+            // ---- first cause must survive a later, different event ----
+            $display("");
+            $display("TEST N2: a later bus error must NOT overwrite the first cause");
+            arm_wait_state("TESTN2", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
+            fast_forward_to_timeout();
+            check("TESTN2", "timeout latched first, error_code = 2",
+                  dut.error_code === E_READ_TIMEOUT, "2",
+                  $sformatf("%0d", dut.error_code));
+            inject_bus_error();
+            // rtl/iopll_clean_top.sv:347 guards the overwrite with
+            // `if (seq_state != SEQ_ERROR)`, so the first cause holds.
+            check("TESTN2", "later avl_error does NOT overwrite error_code 2 with 7",
+                  dut.error_code === E_READ_TIMEOUT, "2 (first cause preserved)",
+                  $sformatf("%0d", dut.error_code));
+            check("TESTN2", "FSM still in SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
 
         end
         else begin
@@ -390,18 +1034,36 @@ module tb_iopll_clean_top;
                   dut.write_was_armed === 1'b1, "1",
                   $sformatf("%b", dut.write_was_armed));
 
+            // ---- command scoreboard for the no-op write build ----
+            $display("  scoreboard: expected stream is");
+            $display("    W 0x010=1, R 0x05C, R 0x05C, W 0x05C=golden, R 0x05C");
+            check_cmd_accounting("TESTG", 5);
+            expect_cmd("TESTG", 0, 1'b1, 9'h010, 32'h0000_0001, 1'b1);
+            expect_cmd("TESTG", 1, 1'b0, 9'h05C, 32'h0000_0000, 1'b0);
+            expect_cmd("TESTG", 2, 1'b0, 9'h05C, 32'h0000_0000, 1'b0);
+            expect_cmd("TESTG", 3, 1'b1, 9'h05C, 32'h0080_0D01, 1'b1);
+            expect_cmd("TESTG", 4, 1'b0, 9'h05C, 32'h0000_0000, 1'b0);
+            check("TESTG", "scoreboard: the only 0x05C write carried golden_c0_value",
+                  dut.u_hvio_avl_master.cmd_log_data[3] === dut.golden_c0_value,
+                  $sformatf("32'h%08h", dut.golden_c0_value),
+                  $sformatf("32'h%08h", dut.u_hvio_avl_master.cmd_log_data[3]));
+
+            repeat (200) @(posedge clk);
+            #1;
+            check("TESTG", "no further command issued in 200 cycles after COMPLETE",
+                  dut.u_hvio_avl_master.cmd_count === 5, "5",
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+            check("TESTG", "still exactly one 0x05C write 200 cycles after COMPLETE",
+                  dut.u_hvio_avl_master.wr_count_05c === 1, "1",
+                  $sformatf("%0d", dut.u_hvio_avl_master.wr_count_05c));
+
             // ==============================================
-            // TEST H : write timeout
+            // TEST H : write timeout, state-driven
             // ==============================================
             $display("");
             $display("TEST H : C0 write never completes");
-            harness_reset();
-            set_reads(32'h0080_0D01, 32'h0080_0D01, 32'h0080_0D01);
-            go_locked();
-            // Allow enable + two reads to finish, then stall the write.
-            repeat (75) @(posedge clk);
-            dut.u_hvio_avl_master.mock_stall = 1'b1;
-            run_until_settled(6000);
+            arm_wait_state("TESTH", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            fast_forward_to_timeout();
 
             check("TESTH", "error_code = 3 (C0 write timeout)",
                   dut.error_code === E_WRITE_TIMEOUT, "3",
@@ -411,17 +1073,12 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.seq_state));
 
             // ==============================================
-            // TEST I : readback timeout
+            // TEST I : readback timeout, state-driven
             // ==============================================
             $display("");
             $display("TEST I : C0 readback never completes");
-            harness_reset();
-            set_reads(32'h0080_0D01, 32'h0080_0D01, 32'h0080_0D01);
-            go_locked();
-            // Allow enable + two reads + the write to finish.
-            repeat (95) @(posedge clk);
-            dut.u_hvio_avl_master.mock_stall = 1'b1;
-            run_until_settled(6000);
+            arm_wait_state("TESTI", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
+            fast_forward_to_timeout();
 
             check("TESTI", "error_code = 4 (C0 readback timeout)",
                   dut.error_code === E_READBACK_TIMEOUT, "4",
@@ -458,20 +1115,191 @@ module tb_iopll_clean_top;
             check("TESTJ", "readback captured for diagnosis",
                   dut.readback_c0_value === 32'hDEAD_BEEF, "32'hDEADBEEF",
                   $sformatf("32'h%08h", dut.readback_c0_value));
+            check("TESTJ", "the mismatching build still wrote 0x05C only once",
+                  dut.u_hvio_avl_master.wr_count_05c === 1, "1",
+                  $sformatf("%0d", dut.u_hvio_avl_master.wr_count_05c));
+
+            // ==============================================
+            // TEST P : timeout boundary on the write-path states
+            // ==============================================
+            $display("");
+            $display("TEST P : timeout boundary on SEQ_WRITE_SAME_WAIT and SEQ_READBACK_WAIT");
+
+            arm_wait_state("TESTP", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT - 12'd1);
+            check("TESTP", "WRITE_SAME_WAIT: done at limit-1 completes the write",
+                  dut.seq_state === S_READBACK_START, "SEQ_READBACK_START (10)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTP", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT);
+            check("TESTP", "WRITE_SAME_WAIT: done on the limit cycle wins over timeout",
+                  dut.seq_state === S_READBACK_START, "SEQ_READBACK_START (10)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTP", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            fast_forward_to_timeout();
+            set_stall(1'b0);
+            repeat (3) @(posedge clk);
+            #1;
+            check("TESTP", "WRITE_SAME_WAIT: late done does NOT leave SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTP", "WRITE_SAME_WAIT: late done keeps error_code 3",
+                  dut.error_code === E_WRITE_TIMEOUT, "3",
+                  $sformatf("%0d", dut.error_code));
+
+            arm_wait_state("TESTP", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT - 12'd1);
+            check("TESTP", "READBACK_WAIT: done at limit-1 completes the readback",
+                  dut.seq_state === S_COMPARE, "SEQ_COMPARE (12)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTP", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
+            done_at_timeout_value(TIMEOUT_LIMIT);
+            check("TESTP", "READBACK_WAIT: done on the limit cycle wins over timeout",
+                  dut.seq_state === S_COMPARE, "SEQ_COMPARE (12)",
+                  $sformatf("%0d", dut.seq_state));
+
+            arm_wait_state("TESTP", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
+            fast_forward_to_timeout();
+            set_stall(1'b0);
+            repeat (3) @(posedge clk);
+            #1;
+            check("TESTP", "READBACK_WAIT: late done does NOT leave SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTP", "READBACK_WAIT: late done keeps error_code 4",
+                  dut.error_code === E_READBACK_TIMEOUT, "4",
+                  $sformatf("%0d", dut.error_code));
+
+            // ==============================================
+            // TEST Q : reset inside the write-path WAIT states
+            // ==============================================
+            $display("");
+            $display("TEST Q : reset asserted inside SEQ_WRITE_SAME_WAIT and SEQ_READBACK_WAIT,");
+            $display("         then one full sequence with NO second reset");
+
+            arm_wait_state("TESTQ", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            reset_in_wait("TESTQ", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            check("TESTQ", "WRITE_SAME_WAIT: reset clears noop_write_issued",
+                  dut.noop_write_issued === 1'b0, "0",
+                  $sformatf("%b", dut.noop_write_issued));
+            wait_state("TESTQ", S_COMPLETE, "SEQ_COMPLETE", 4000);
+            check("TESTQ", "WRITE_SAME_WAIT: full sequence completes after reset release",
+                  dut.sequence_complete === 1'b1 && dut.sequence_error === 1'b0,
+                  "sequence_complete=1, sequence_error=0",
+                  $sformatf("complete=%b error=%b",
+                            dut.sequence_complete, dut.sequence_error));
+
+            arm_wait_state("TESTQ", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
+            reset_in_wait("TESTQ", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
+            check("TESTQ", "READBACK_WAIT: reset clears noop_match",
+                  dut.noop_match === 1'b0, "0",
+                  $sformatf("%b", dut.noop_match));
+            wait_state("TESTQ", S_COMPLETE, "SEQ_COMPLETE", 4000);
+            check("TESTQ", "READBACK_WAIT: full sequence completes after reset release",
+                  dut.sequence_complete === 1'b1 && dut.sequence_error === 1'b0,
+                  "sequence_complete=1, sequence_error=0",
+                  $sformatf("complete=%b error=%b",
+                            dut.sequence_complete, dut.sequence_error));
+
+            // ==============================================
+            // TEST R : avl_error in the write-path WAIT states
+            // ==============================================
+            $display("");
+            $display("TEST R : avl_error injected in SEQ_WRITE_SAME_WAIT and SEQ_READBACK_WAIT");
+
+            arm_wait_state("TESTR", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            i = dut.u_hvio_avl_master.cmd_count;
+            inject_bus_error();
+            check("TESTR", "WRITE_SAME_WAIT: error_code = 7",
+                  dut.error_code === E_BUS_PROTOCOL, "7",
+                  $sformatf("%0d", dut.error_code));
+            check("TESTR", "WRITE_SAME_WAIT: FSM in SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            repeat (50) @(posedge clk);
+            #1;
+            check("TESTR", "WRITE_SAME_WAIT: no new command after SEQ_ERROR",
+                  dut.u_hvio_avl_master.cmd_count === i,
+                  $sformatf("%0d (unchanged)", i),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+            check("TESTR", "WRITE_SAME_WAIT: no readback was attempted after the error",
+                  dut.readback_c0_value === 32'h0000_0000, "32'h00000000",
+                  $sformatf("32'h%08h", dut.readback_c0_value));
+
+            arm_wait_state("TESTR", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
+            i = dut.u_hvio_avl_master.cmd_count;
+            inject_bus_error();
+            check("TESTR", "READBACK_WAIT: error_code = 7",
+                  dut.error_code === E_BUS_PROTOCOL, "7",
+                  $sformatf("%0d", dut.error_code));
+            check("TESTR", "READBACK_WAIT: FSM in SEQ_ERROR",
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+            check("TESTR", "READBACK_WAIT: noop_match was never asserted",
+                  dut.noop_match === 1'b0, "0",
+                  $sformatf("%b", dut.noop_match));
+            repeat (50) @(posedge clk);
+            #1;
+            check("TESTR", "READBACK_WAIT: no new command after SEQ_ERROR",
+                  dut.u_hvio_avl_master.cmd_count === i,
+                  $sformatf("%0d (unchanged)", i),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+
+            // ---- first cause preservation on the write path ----
+            $display("");
+            $display("TEST R2: a later bus error must NOT overwrite the first cause");
+            arm_wait_state("TESTR2", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
+            fast_forward_to_timeout();
+            check("TESTR2", "write timeout latched first, error_code = 3",
+                  dut.error_code === E_WRITE_TIMEOUT, "3",
+                  $sformatf("%0d", dut.error_code));
+            inject_bus_error();
+            check("TESTR2", "later avl_error does NOT overwrite error_code 3 with 7",
+                  dut.error_code === E_WRITE_TIMEOUT, "3 (first cause preserved)",
+                  $sformatf("%0d", dut.error_code));
         end
+
+        // ============================================================
+        // GLOBAL RESULTS
+        // ============================================================
+        repeat (200) @(posedge clk);
+        #1;
+
+        $display("");
+        $display("GLOBAL MONITOR RESULTS  (%0d clock cycles observed)", monitor_cycles);
+        if (!ARM) begin
+            check("GLOBAL", "parameter=0: address 0x05C was NEVER written, whole run",
+                  c0_write_violations === 0, "0 violations",
+                  $sformatf("%0d violations", c0_write_violations));
+        end
+        check("GLOBAL", "no cmd_start was ever issued from SEQ_ERROR",
+              cmd_start_after_error === 0, "0",
+              $sformatf("%0d", cmd_start_after_error));
 
         $display("");
         $display("============================================================");
         $display("tb_iopll_clean_top SUMMARY  (ENABLE_C0_NOOP_WRITE = %0d)", ARM);
         $display("  PASS : %0d", pass_count);
         $display("  FAIL : %0d", fail_count);
-        if (fail_count == 0) $display("  RESULT: ALL TESTS PASSED");
-        else                 $display("  RESULT: FAILURES PRESENT");
         $display("  REMINDER: mock models. Not hardware authorisation.");
         $display("============================================================");
 
         repeat (5) @(posedge clk);
-        $finish;
+
+        if (fail_count == 0) begin
+            $display("  RESULT: ALL TESTS PASSED");
+            $finish;
+        end
+        else begin
+            // $fatal makes vvp exit non-zero so that the shell runner
+            // can detect the failure.  A plain $display followed by
+            // $finish exits 0 and would be reported as a pass.
+            $display("  RESULT: FAILURES PRESENT");
+            $fatal(1, "tb_iopll_clean_top (ARM=%0d): %0d failed checks", ARM, fail_count);
+        end
     end
 
 endmodule

@@ -14,6 +14,14 @@
 //
 // Every expectation below was derived by reading
 // rtl/hvio_avl_master.sv, not from a datasheet.
+//
+// CLOCK DISCIPLINE
+// ----------------
+// Stimulus is driven on NEGEDGE; the DUT samples on posedge, so
+// a stimulus write never shares a timestep with the edge that
+// samples it.  DUT outputs are read AFTER a posedge with an
+// explicit #1, so that the non-blocking update has been
+// committed before it is compared.
 // ============================================================
 
 module tb_hvio_avl_master;
@@ -23,6 +31,10 @@ module tb_hvio_avl_master;
     integer fail_count = 0;
     integer cycle_num  = 0;
 
+    // check() is this testbench's assertion primitive: a condition
+    // that must hold at the moment it is evaluated.  Failures are
+    // recorded with expected, actual, cycle and time, and the run
+    // ends in $fatal so the shell sees a non-zero exit status.
     task automatic check(
         input string  test_name,
         input string  what,
@@ -59,23 +71,26 @@ module tb_hvio_avl_master;
     logic        done;
     logic        error;
 
-    logic [8:0] core_avl_address;
-    logic       core_avl_read;
-    logic [7:0] core_avl_readdata;
-    logic       core_avl_write;
-    logic [7:0] core_avl_writedata;
+    logic [8:0]  core_avl_address;
+    logic        core_avl_read;
+    logic [7:0]  core_avl_readdata;
+    logic        core_avl_write;
+    logic [7:0]  core_avl_writedata;
 
     hvio_avl_master dut (
         .clk                (clk),
         .rst_n              (rst_n),
+
         .cmd_start          (cmd_start),
         .cmd_write          (cmd_write),
         .cmd_address        (cmd_address),
         .cmd_writedata      (cmd_writedata),
+
         .cmd_readdata       (cmd_readdata),
         .busy               (busy),
         .done               (done),
         .error              (error),
+
         .core_avl_address   (core_avl_address),
         .core_avl_read      (core_avl_read),
         .core_avl_readdata  (core_avl_readdata),
@@ -109,24 +124,54 @@ module tb_hvio_avl_master;
         endcase
     end
 
-    // ---------------- observation recorders ----------------
+    // ---------------- fixed-address monitor ----------------
+    //
+    // The previous revision sampled core_avl_address on three
+    // hand-picked write cycles only, while the test was named as
+    // though it covered the whole transaction.  This monitor now
+    // checks EVERY clock on which busy is high, for reads and
+    // writes alike, and counts both the violations and the number
+    // of cycles actually inspected.  Reporting the inspected count
+    // is what stops "0 violations" from passing vacuously if the
+    // monitor were never enabled.
+    logic [8:0]  expected_addr;
+    logic        addr_check_en;
+    integer      addr_violations;
+    integer      addr_cycles_checked;
+
+    always @(posedge clk) begin
+        #1;
+        if (addr_check_en && busy) begin
+            addr_cycles_checked = addr_cycles_checked + 1;
+            if (core_avl_address !== expected_addr) begin
+                addr_violations = addr_violations + 1;
+            end
+        end
+    end
+
+    task automatic arm_addr_monitor(input logic [8:0] addr);
+        begin
+            expected_addr       = addr;
+            addr_violations     = 0;
+            addr_cycles_checked = 0;
+            addr_check_en       = 1'b1;
+        end
+    endtask
+
+    // ---------------- write-cycle recorder ----------------
     integer      wr_cycle;
     logic [7:0]  wr_byte   [0:15];   // core_avl_writedata per write cycle
     logic [8:0]  wr_addr   [0:15];   // core_avl_address per write cycle
     integer      wr_len;
 
-    integer      rd_addr_stable;
-    logic [8:0]  rd_addr_first;
-
     integer      done_pulses;
     integer      error_pulses;
+    logic        clear_counters;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            wr_cycle       <= 0;
-            wr_len         <= 0;
-            rd_addr_stable <= 1;
-            rd_addr_first  <= 9'h1FF;
+            wr_cycle <= 0;
+            wr_len   <= 0;
         end
         else begin
             if (core_avl_write) begin
@@ -140,17 +185,10 @@ module tb_hvio_avl_master;
             else begin
                 wr_cycle <= 0;
             end
-
-            if (core_avl_read) begin
-                if (read_cycle == 0) rd_addr_first <= core_avl_address;
-                else if (core_avl_address !== rd_addr_first) rd_addr_stable <= 0;
-            end
         end
     end
 
     // done / error pulse counters, cleared by the test sequencer
-    logic clear_counters;
-
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             done_pulses  <= 0;
@@ -177,6 +215,7 @@ module tb_hvio_avl_master;
             cmd_write     = is_write;
             cmd_address   = address;
             cmd_writedata = writedata;
+            arm_addr_monitor(address);
             cmd_start     = 1'b1;
             @(negedge clk);
             cmd_start     = 1'b0;
@@ -185,25 +224,47 @@ module tb_hvio_avl_master;
 
     task automatic reset_dut;
         begin
-            rst_n = 1'b0;
-            cmd_start = 1'b0; cmd_write = 1'b0;
-            cmd_address = 9'd0; cmd_writedata = 32'd0;
+            @(negedge clk);
+            rst_n          = 1'b0;
+            cmd_start      = 1'b0;
+            cmd_write      = 1'b0;
+            cmd_address    = 9'd0;
+            cmd_writedata  = 32'd0;
+            addr_check_en  = 1'b0;
             clear_counters = 1'b1;
             repeat (3) @(posedge clk);
             @(negedge clk);
-            rst_n = 1'b1;
+            rst_n          = 1'b1;
             clear_counters = 1'b0;
             @(negedge clk);
         end
     endtask
 
+    task automatic wait_done(input string test_name, input integer max_cycles);
+        integer guard;
+        begin
+            guard = 0;
+            while (!done && guard < max_cycles) begin
+                @(posedge clk);
+                #1;
+                guard = guard + 1;
+            end
+            check(test_name, $sformatf("done asserted within %0d cycles", max_cycles),
+                  done === 1'b1, "done=1",
+                  $sformatf("done=%b after %0d cycles", done, guard));
+        end
+    endtask
+
     integer i;
-    integer guard;
-    string  s_exp, s_act;
 
     initial begin
         $dumpfile("simulation/waves_hvio_avl_master.vcd");
         $dumpvars(0, tb_hvio_avl_master);
+
+        addr_check_en       = 1'b0;
+        expected_addr       = 9'h000;
+        addr_violations     = 0;
+        addr_cycles_checked = 0;
 
         $display("============================================================");
         $display("tb_hvio_avl_master  --  characterises CURRENT RTL behaviour");
@@ -219,37 +280,34 @@ module tb_hvio_avl_master;
 
         pulse_command(1'b0, 9'h05C, 32'h0000_0000);
 
-        // cmd_start must be accepted exactly once: it is already
-        // deasserted by pulse_command after one cycle.
         check("TEST1", "busy asserted after command accepted",
               busy === 1'b1, "busy=1", $sformatf("busy=%b", busy));
 
-        guard = 0;
-        while (!done && guard < 100) begin
-            @(posedge clk);
-            guard = guard + 1;
-        end
-
-        check("TEST1", "done asserted within 100 cycles",
-              done === 1'b1, "done=1", $sformatf("done=%b after %0d cycles", done, guard));
+        wait_done("TEST1", 100);
 
         check("TEST1", "assembled 32-bit read data",
               cmd_readdata === 32'hDDCC_BBAA,
               "32'hDDCCBBAA  (cycle6->[7:0], 7->[15:8], 8->[23:16], 9->[31:24])",
               $sformatf("32'h%08h", cmd_readdata));
 
-        check("TEST1", "address held constant for whole read",
-              rd_addr_stable === 1, "address never changes",
-              $sformatf("stable=%0d, first=0x%03h", rd_addr_stable, rd_addr_first));
+        addr_check_en = 1'b0;
+        $display("  address monitor inspected %0d busy cycles", addr_cycles_checked);
+        check("TEST1", "core_avl_address constant on EVERY busy cycle of the read",
+              addr_violations === 0 && addr_cycles_checked >= 15,
+              "0 violations over >= 15 inspected cycles",
+              $sformatf("%0d violations over %0d inspected cycles",
+                        addr_violations, addr_cycles_checked));
 
         check("TEST1", "no error raised",
               error_pulses === 0, "0 error pulses", $sformatf("%0d", error_pulses));
 
         @(posedge clk);
+        #1;
         check("TEST1", "done is a single-cycle pulse",
               done_pulses === 1, "1 done pulse", $sformatf("%0d", done_pulses));
 
         repeat (2) @(posedge clk);
+        #1;
         check("TEST1", "busy returns to 0 after transaction",
               busy === 1'b0, "busy=0", $sformatf("busy=%b", busy));
 
@@ -261,15 +319,7 @@ module tb_hvio_avl_master;
         reset_dut();
 
         pulse_command(1'b1, 9'h05C, 32'h1234_5678);
-
-        guard = 0;
-        while (!done && guard < 100) begin
-            @(posedge clk);
-            guard = guard + 1;
-        end
-
-        check("TEST2", "done asserted within 100 cycles",
-              done === 1'b1, "done=1", $sformatf("done=%b", done));
+        wait_done("TEST2", 100);
 
         $display("  OBSERVED write cycles (core_avl_write high), %0d total:", wr_len);
         for (i = 0; i < wr_len && i < 16; i = i + 1) begin
@@ -298,33 +348,45 @@ module tb_hvio_avl_master;
         check("TEST2", "cycle 9 holds data[31:24] again",
               wr_byte[9] === 8'h12, "0x12", $sformatf("0x%02h", wr_byte[9]));
 
-        check("TEST2", "address held constant for whole write",
-              (wr_addr[0]===9'h05C && wr_addr[5]===9'h05C && wr_addr[9]===9'h05C),
-              "0x05C on every write cycle",
-              $sformatf("c0=0x%03h c5=0x%03h c9=0x%03h", wr_addr[0], wr_addr[5], wr_addr[9]));
+        addr_check_en = 1'b0;
+        $display("  address monitor inspected %0d busy cycles", addr_cycles_checked);
+        check("TEST2", "core_avl_address constant on EVERY busy cycle of the write",
+              addr_violations === 0 && addr_cycles_checked >= 15,
+              "0 violations over >= 15 inspected cycles",
+              $sformatf("%0d violations over %0d inspected cycles",
+                        addr_violations, addr_cycles_checked));
 
         $display("  NOTE: the above records what THIS RTL emits.");
         $display("        It does NOT prove the real HVIO protocol wants the same.");
 
         // =====================================================
-        // TEST 3 : cmd_start while busy
+        // TEST 3 : cmd_start while busy, several cycles late
         // =====================================================
         $display("");
-        $display("TEST 3 : second cmd_start while a transaction is active");
+        $display("TEST 3 : second cmd_start well inside an active transaction");
         reset_dut();
 
         pulse_command(1'b0, 9'h05C, 32'h0000_0000);
         repeat (3) @(posedge clk);
+        #1;
 
         check("TEST3", "transaction is active (busy=1) before 2nd command",
               busy === 1'b1, "busy=1", $sformatf("busy=%b", busy));
 
-        clear_counters = 1'b1; @(posedge clk); clear_counters = 1'b0;
+        @(negedge clk);
+        clear_counters = 1'b1;
+        @(posedge clk);
+        @(negedge clk);
+        clear_counters = 1'b0;
 
-        pulse_command(1'b0, 9'h010, 32'h0000_0000);
-        // Sample after the non-blocking update has settled.  Reading
-        // error_pulses at the posedge itself returns the pre-update
-        // value and would report a false negative.
+        // Offer a second command.  The address monitor is left armed
+        // on the ORIGINAL address, so a restart would show up as an
+        // address violation as well as an error.
+        cmd_write   = 1'b0;
+        cmd_address = 9'h010;
+        cmd_start   = 1'b1;
+        @(negedge clk);
+        cmd_start   = 1'b0;
         @(posedge clk);
         #1;
 
@@ -335,13 +397,17 @@ module tb_hvio_avl_master;
         $display("  OBSERVED behaviour: RTL flags error and does NOT restart");
         $display("        (rtl/hvio_avl_master.sv:86-88 raises error, state unchanged)");
 
-        guard = 0;
-        while (!done && guard < 100) begin
-            @(posedge clk);
-            guard = guard + 1;
-        end
-        check("TEST3", "original transaction still completes",
-              done === 1'b1, "done=1", $sformatf("done=%b", done));
+        wait_done("TEST3", 100);
+
+        addr_check_en = 1'b0;
+        check("TEST3", "rejected command did not change core_avl_address",
+              addr_violations === 0,
+              "0 violations (address stayed 0x05C)",
+              $sformatf("%0d violations over %0d inspected cycles",
+                        addr_violations, addr_cycles_checked));
+        check("TEST3", "original read still returned the correct data",
+              cmd_readdata === 32'hDDCC_BBAA, "32'hDDCCBBAA",
+              $sformatf("32'h%08h", cmd_readdata));
 
         // =====================================================
         // TEST 4 : reset during a transaction
@@ -352,6 +418,7 @@ module tb_hvio_avl_master;
 
         pulse_command(1'b1, 9'h05C, 32'hDEAD_BEEF);
         repeat (4) @(posedge clk);
+        #1;
         check("TEST4", "transaction active before reset",
               busy === 1'b1, "busy=1", $sformatf("busy=%b", busy));
 
@@ -384,15 +451,93 @@ module tb_hvio_avl_master;
         repeat (2) @(posedge clk);
 
         pulse_command(1'b0, 9'h05C, 32'h0000_0000);
-        guard = 0;
-        while (!done && guard < 100) begin
-            @(posedge clk);
-            guard = guard + 1;
-        end
+        wait_done("TEST4", 100);
         check("TEST4", "master usable again after reset release",
-              done === 1'b1 && cmd_readdata === 32'hDDCC_BBAA,
-              "done=1, readdata=32'hDDCCBBAA",
-              $sformatf("done=%b readdata=32'h%08h", done, cmd_readdata));
+              cmd_readdata === 32'hDDCC_BBAA,
+              "readdata=32'hDDCCBBAA",
+              $sformatf("readdata=32'h%08h", cmd_readdata));
+
+        addr_check_en = 1'b0;
+
+        // =====================================================
+        // TEST 5 : cmd_start held high on two ADJACENT clocks
+        //
+        // No ideal behaviour is assumed here.  The test records what
+        // the RTL actually does with the second assertion and then
+        // asserts that recorded behaviour, so that a future change to
+        // the RTL has to be a deliberate one.
+        // =====================================================
+        $display("");
+        $display("TEST 5 : cmd_start asserted on two consecutive clocks");
+        reset_dut();
+
+        @(negedge clk);
+        cmd_write     = 1'b0;
+        cmd_address   = 9'h044;
+        cmd_writedata = 32'h0000_0000;
+        arm_addr_monitor(9'h044);
+        cmd_start     = 1'b1;          // assertion 1
+
+        @(posedge clk);                // edge 1 : state is IDLE here
+        #1;
+        check("TEST5", "clock 1: first assertion is accepted (busy=1)",
+              busy === 1'b1, "busy=1", $sformatf("busy=%b", busy));
+        check("TEST5", "clock 1: no error on the accepted command",
+              error === 1'b0, "error=0", $sformatf("error=%b", error));
+        check("TEST5", "clock 1: address latched from the FIRST command",
+              core_avl_address === 9'h044, "0x044",
+              $sformatf("0x%03h", core_avl_address));
+        check("TEST5", "clock 1: read strobe asserted for the first command",
+              core_avl_read === 1'b1, "core_avl_read=1",
+              $sformatf("%b", core_avl_read));
+
+        // cmd_start is deliberately still high across edge 2.
+        @(posedge clk);                // edge 2 : state is no longer IDLE
+        #1;
+        check("TEST5", "clock 2: second consecutive assertion raises error",
+              error === 1'b1, "error=1", $sformatf("error=%b", error));
+        check("TEST5", "clock 2: busy stays high, transaction not restarted",
+              busy === 1'b1, "busy=1", $sformatf("busy=%b", busy));
+        check("TEST5", "clock 2: cycle_count advanced, it did not reset to 0",
+              dut.cycle_count === 4'd1, "cycle_count=1",
+              $sformatf("cycle_count=%0d", dut.cycle_count));
+        check("TEST5", "clock 2: done not asserted",
+              done === 1'b0, "done=0", $sformatf("done=%b", done));
+        check("TEST5", "clock 2: address unchanged by the rejected command",
+              core_avl_address === 9'h044, "0x044",
+              $sformatf("0x%03h", core_avl_address));
+        check("TEST5", "clock 2: writedata still 0x00, no write was started",
+              core_avl_writedata === 8'h00, "0x00",
+              $sformatf("0x%02h", core_avl_writedata));
+
+        @(negedge clk);
+        cmd_start = 1'b0;
+        @(posedge clk);
+        #1;
+        check("TEST5", "clock 3: the busy-command error is a single-cycle pulse",
+              error === 1'b0, "error=0", $sformatf("error=%b", error));
+
+        wait_done("TEST5", 100);
+        // done_pulses is registered on the edge AFTER done goes high,
+        // so the counter must be sampled one clock later than the
+        // done flag itself.
+        @(posedge clk);
+        #1;
+        check("TEST5", "exactly one error pulse for the whole episode",
+              error_pulses === 1, "1", $sformatf("%0d", error_pulses));
+        check("TEST5", "exactly one done pulse, so only ONE command ran",
+              done_pulses === 1, "1", $sformatf("%0d", done_pulses));
+        check("TEST5", "the surviving transaction returned the read data",
+              cmd_readdata === 32'hDDCC_BBAA, "32'hDDCCBBAA",
+              $sformatf("32'h%08h", cmd_readdata));
+
+        addr_check_en = 1'b0;
+        $display("  address monitor inspected %0d busy cycles", addr_cycles_checked);
+        check("TEST5", "core_avl_address constant on EVERY busy cycle despite the reject",
+              addr_violations === 0 && addr_cycles_checked >= 15,
+              "0 violations over >= 15 inspected cycles",
+              $sformatf("%0d violations over %0d inspected cycles",
+                        addr_violations, addr_cycles_checked));
 
         // =====================================================
         $display("");
@@ -400,12 +545,21 @@ module tb_hvio_avl_master;
         $display("tb_hvio_avl_master SUMMARY");
         $display("  PASS : %0d", pass_count);
         $display("  FAIL : %0d", fail_count);
-        if (fail_count == 0) $display("  RESULT: ALL TESTS PASSED");
-        else                 $display("  RESULT: FAILURES PRESENT");
         $display("============================================================");
 
         repeat (5) @(posedge clk);
-        $finish;
+
+        if (fail_count == 0) begin
+            $display("  RESULT: ALL TESTS PASSED");
+            $finish;
+        end
+        else begin
+            // $fatal makes vvp exit non-zero so that the shell runner
+            // can detect the failure.  A plain $display followed by
+            // $finish exits 0 and would be reported as a pass.
+            $display("  RESULT: FAILURES PRESENT");
+            $fatal(1, "tb_hvio_avl_master: %0d failed checks", fail_count);
+        end
     end
 
 endmodule
