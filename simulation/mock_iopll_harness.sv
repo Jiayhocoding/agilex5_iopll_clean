@@ -106,9 +106,22 @@ endmodule
 //
 // Observations (updated on posedge, read after the edge):
 //   rd_index          number of reads completed since reset
-//   wr_count_05c      cumulative writes issued to address 0x05C.
-//                     Deliberately NOT cleared by rst_n so that a
-//                     stray write cannot be hidden by a reset.
+//   wr_count_05c      writes issued to address 0x05C.  Its exact
+//                     scope matters, so state it plainly:
+//                       - it is NOT cleared by the DUT reset
+//                         (rst_n), so a reset cannot hide a write
+//                         that already happened;
+//                       - it IS cleared deliberately by the
+//                         testbench task harness_reset(), which
+//                         means it counts within one test case, at
+//                         case boundaries, and not across the run;
+//                       - it is therefore NOT the whole-run safety
+//                         check.  For ENABLE_C0_NOOP_WRITE = 0 the
+//                         testbench runs a separate global
+//                         violation monitor that is never cleared
+//                         at a case boundary, and that monitor is
+//                         what guarantees address 0x05C is never
+//                         written anywhere in the run.
 //   last_wr_data      payload of the most recent write
 //   last_wr_addr      address of the most recent write
 //
@@ -201,6 +214,10 @@ module hvio_avl_master (
             // restarted after reset replays from entry 0.  Without
             // this the "reset, then complete a normal sequence
             // with no second reset" tests could not be written.
+            //
+            // wr_count_05c is deliberately absent from this reset
+            // branch: a write already issued must stay counted even
+            // if the design is reset afterwards.
             rd_index           <= 0;
         end
         else begin

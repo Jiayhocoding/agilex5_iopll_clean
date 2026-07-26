@@ -88,6 +88,22 @@ module tb_iopll_clean_top;
     // recorded with the expected value, the actual value and the
     // simulation time, and the run is failed at the end via $fatal
     // so that the shell sees a non-zero exit status.
+    //
+    // KNOWN LIMITATION - failure COUNT, not failure DETECTION
+    // ------------------------------------------------------------
+    // fail_count is a plain variable incremented from more than one
+    // process: the main stimulus thread and the always @(posedge)
+    // monitors below.  If two of those report a failure at the same
+    // simulation time, the reported total can be lower than the
+    // number of things that actually went wrong.
+    //
+    // This is a reporting-accuracy limit only.  It cannot turn a
+    // failing run into a passing one: any single failure still
+    // leaves fail_count non-zero, which still takes the $fatal path,
+    // which still makes vvp exit non-zero.  The PASS/FAIL verdict is
+    // therefore unaffected, and the run is not made to look clean.
+    // Left unrefactored on purpose; fixing it would mean serialising
+    // the reporters for no verdict benefit.
     // ------------------------------------------------------------
     task automatic check(
         input string test_name,
@@ -131,6 +147,30 @@ module tb_iopll_clean_top;
     integer c0_write_violations   = 0;
     integer cmd_start_after_error = 0;
     integer monitor_cycles        = 0;
+
+    // ------------------------------------------------------------
+    // Independent avl_done pulse monitor
+    //
+    // This counts pulses on the DUT's own avl_done input, not on
+    // anything inside the harness.  It exists so that the late-done
+    // tests can PROVE a done pulse was delivered, instead of
+    // inferring it from the fact that the harness was told to
+    // release a stalled transaction.  Without it, a late-done test
+    // that silently delivered no done at all would still pass every
+    // "FSM stayed in SEQ_ERROR" check, for the wrong reason.
+    //
+    // The harness registers done on a posedge and clears it on the
+    // next one, so sampling once per posedge after #1 yields exactly
+    // one count per pulse.
+    // ------------------------------------------------------------
+    integer avl_done_pulses = 0;
+
+    always @(posedge clk) begin
+        #1;
+        if (dut.avl_done === 1'b1) begin
+            avl_done_pulses = avl_done_pulses + 1;
+        end
+    end
 
     always @(posedge clk) begin
         #1;
@@ -346,14 +386,22 @@ module tb_iopll_clean_top;
         end
     endtask
 
-    // Drive the shared timeout counter to one below the limit and
-    // let the design count the remainder itself.
+    // PRIORITY BOUNDARY INJECTION - not a natural counter timeout.
     //
-    // This exercises the real comparison against TIMEOUT_LIMIT
-    // without simulating 4095 idle cycles in every state.  It does
-    // NOT prove the counter can reach the limit unaided, so TEST C
-    // still performs one un-forced, full-length timeout.
-    task automatic fast_forward_to_timeout;
+    // Forces the shared timeout counter to one below the limit and
+    // lets the design take the last two steps itself.  What this
+    // establishes is exactly one thing: that the comparison against
+    // TIMEOUT_LIMIT, and the branch it selects, behave correctly at
+    // the boundary.
+    //
+    // What it does NOT establish, and must never be described as:
+    //   - that timeout_counter can count from 0 to TIMEOUT_LIMIT
+    //     unaided
+    //   - that the timeout is really 4096 cycles long in a build
+    //     that nobody forced
+    // Only TEST C provides that evidence, by running the counter its
+    // full natural length with no force anywhere.
+    task automatic inject_counter_to_limit_and_timeout;
         begin
             @(negedge clk);
             force dut.timeout_counter = TIMEOUT_LIMIT - 12'd1;
@@ -390,6 +438,93 @@ module tb_iopll_clean_top;
             @(posedge clk);       // harness registers done=1 and error=1
             @(posedge clk);       // FSM samples both
             #1;
+        end
+    endtask
+
+    // ------------------------------------------------------------
+    // Late done after the timeout has already latched an error.
+    //
+    // Precondition: the FSM is in SEQ_ERROR because a timeout fired,
+    // and the harness is still holding the transaction that timed
+    // out.  Clearing the hold retires that transaction and produces
+    // a genuine, late avl_done pulse.
+    //
+    // Every obligation is asserted explicitly.  In particular the
+    // arrival of the pulse is PROVEN by the independent
+    // avl_done_pulses monitor rather than assumed from the fact that
+    // the harness was told to release: if no done were delivered,
+    // every "still in SEQ_ERROR" check would pass vacuously, and the
+    // test would be asserting nothing at all.
+    // ------------------------------------------------------------
+    task automatic late_done_after_error(
+        input string test_name,
+        input string sname,
+        input [2:0]  expected_code
+    );
+        integer done_before;
+        integer cmd_before;
+        begin
+            done_before = avl_done_pulses;
+            cmd_before  = dut.u_hvio_avl_master.cmd_count;
+
+            set_stall(1'b0);
+            repeat (5) @(posedge clk);
+            #1;
+
+            check(test_name,
+                  $sformatf("%s: a late avl_done pulse was actually delivered", sname),
+                  avl_done_pulses === done_before + 1,
+                  $sformatf("exactly 1 new done pulse (total %0d)", done_before + 1),
+                  $sformatf("%0d new pulses (total %0d)",
+                            avl_done_pulses - done_before, avl_done_pulses));
+
+            check(test_name,
+                  $sformatf("%s: late done did NOT move the FSM out of SEQ_ERROR", sname),
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+
+            check(test_name,
+                  $sformatf("%s: late done did NOT change error_code", sname),
+                  dut.error_code === expected_code,
+                  $sformatf("%0d (unchanged)", expected_code),
+                  $sformatf("%0d", dut.error_code));
+
+            check(test_name,
+                  $sformatf("%s: late done did NOT set sequence_complete", sname),
+                  dut.sequence_complete === 1'b0, "0",
+                  $sformatf("%b", dut.sequence_complete));
+
+            check(test_name,
+                  $sformatf("%s: sequence_error still asserted after late done", sname),
+                  dut.sequence_error === 1'b1, "1",
+                  $sformatf("%b", dut.sequence_error));
+
+            check(test_name,
+                  $sformatf("%s: late done issued no new command", sname),
+                  dut.u_hvio_avl_master.cmd_count === cmd_before,
+                  $sformatf("%0d (unchanged)", cmd_before),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
+
+            // Hold the observation open well past the pulse.
+            repeat (100) @(posedge clk);
+            #1;
+
+            check(test_name,
+                  $sformatf("%s: no further done pulse in the next 100 cycles", sname),
+                  avl_done_pulses === done_before + 1,
+                  $sformatf("still %0d", done_before + 1),
+                  $sformatf("%0d", avl_done_pulses));
+
+            check(test_name,
+                  $sformatf("%s: still in SEQ_ERROR 100 cycles after late done", sname),
+                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
+                  $sformatf("%0d", dut.seq_state));
+
+            check(test_name,
+                  $sformatf("%s: still no new command 100 cycles after late done", sname),
+                  dut.u_hvio_avl_master.cmd_count === cmd_before,
+                  $sformatf("%0d (unchanged)", cmd_before),
+                  $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
         end
     endtask
 
@@ -615,44 +750,61 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.u_hvio_avl_master.cmd_count));
 
             // ==============================================
-            // TEST C : enable timeout, FULL LENGTH, no forcing
+            // TEST C : NATURAL COUNTER TIMEOUT
+            //
+            // The only test in this file that lets timeout_counter
+            // count from 0 to TIMEOUT_LIMIT entirely on its own.
+            // Nothing is forced anywhere in this test.  It is the
+            // sole evidence that the counter really can reach the
+            // limit unaided; every other timeout test injects the
+            // counter value and proves only branch priority.
             // ==============================================
             $display("");
-            $display("TEST C : enable transaction never completes");
-            $display("  timeout_counter runs its full 4096-cycle length unaided");
+            $display("TEST C : NATURAL counter timeout, enable transaction never completes");
+            $display("  timeout_counter counts 0 -> %0d unaided, no force anywhere", TIMEOUT_LIMIT);
             harness_reset();
             set_reads_all(32'h0080_0D01);
             set_stall(1'b1);
             go_locked();
             run_until_settled(6000);
 
-            check("TESTC", "error_code = 1 (enable timeout)",
+            check("TESTC", "natural timeout: error_code = 1 (enable timeout)",
                   dut.error_code === E_ENABLE_TIMEOUT, "1",
                   $sformatf("%0d", dut.error_code));
-            check("TESTC", "sequence_error = 1",
+            check("TESTC", "natural timeout: sequence_error = 1",
                   dut.sequence_error === 1'b1, "1",
                   $sformatf("%b", dut.sequence_error));
-            check("TESTC", "FSM in SEQ_ERROR",
+            check("TESTC", "natural timeout: FSM in SEQ_ERROR",
                   dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
                   $sformatf("%0d", dut.seq_state));
+            check("TESTC", "natural timeout: counter reached TIMEOUT_LIMIT with no force applied",
+                  dut.timeout_counter === TIMEOUT_LIMIT,
+                  $sformatf("%0d", TIMEOUT_LIMIT),
+                  $sformatf("%0d", dut.timeout_counter));
 
             // ==============================================
-            // TEST D : initial read timeout, state-driven
+            // TEST D : initial read timeout, INJECTED counter
+            //
+            // The counter is forced to the boundary rather than
+            // counted out.  This checks that SEQ_READ_GOLDEN_WAIT
+            // selects the timeout branch and latches error_code 2.
+            // It is NOT a 4096-cycle natural timeout; only TEST C is.
             // ==============================================
             $display("");
             $display("TEST D : enable succeeds, first read never completes");
+            $display("  INJECTED counter boundary, not a natural 4096-cycle count");
             arm_wait_state("TESTD", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
 
             check("TESTD", "register_enable_done = 1 before the stall",
                   dut.register_enable_done === 1'b1, "1",
                   $sformatf("%b", dut.register_enable_done));
 
-            fast_forward_to_timeout();
+            inject_counter_to_limit_and_timeout();
 
-            check("TESTD", "error_code = 2 (initial C0 read timeout)",
+            check("TESTD", "injected boundary: error_code = 2 (initial C0 read timeout)",
                   dut.error_code === E_READ_TIMEOUT, "2",
                   $sformatf("%0d", dut.error_code));
-            check("TESTD", "FSM in SEQ_ERROR",
+            check("TESTD", "injected boundary: FSM in SEQ_ERROR",
                   dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
                   $sformatf("%0d", dut.seq_state));
 
@@ -746,7 +898,9 @@ module tb_iopll_clean_top;
             // TEST K : timeout boundary, three cases per state
             // ==============================================
             $display("");
-            $display("TEST K : timeout boundary at TIMEOUT_LIMIT = %0d", TIMEOUT_LIMIT);
+            $display("TEST K : PRIORITY BOUNDARY INJECTION at TIMEOUT_LIMIT = %0d", TIMEOUT_LIMIT);
+            $display("  timeout_counter is FORCED to the boundary. This verifies which");
+            $display("  branch wins, not that the counter can count there by itself.");
             $display("  K1 done one cycle before the limit  -> must succeed");
             $display("  K2 done on the same cycle as the limit");
             $display("  K3 done one cycle after SEQ_ERROR   -> must stay in error");
@@ -779,21 +933,11 @@ module tb_iopll_clean_top;
 
             // ---- K3 : done arriving after the error is latched ----
             arm_wait_state("TESTK", S_ENABLE_WAIT, "SEQ_ENABLE_WAIT");
-            fast_forward_to_timeout();
-            check("TESTK", "ENABLE_WAIT: timeout latched error_code 1",
+            inject_counter_to_limit_and_timeout();
+            check("TESTK", "ENABLE_WAIT: injected boundary latched error_code 1",
                   dut.error_code === E_ENABLE_TIMEOUT, "1",
                   $sformatf("%0d", dut.error_code));
-            // The transaction is still held by the harness, so
-            // clearing the stall now delivers a late done.
-            set_stall(1'b0);
-            repeat (3) @(posedge clk);
-            #1;
-            check("TESTK", "ENABLE_WAIT: late done does NOT leave SEQ_ERROR",
-                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
-                  $sformatf("%0d", dut.seq_state));
-            check("TESTK", "ENABLE_WAIT: late done does NOT clear error_code",
-                  dut.error_code === E_ENABLE_TIMEOUT, "1",
-                  $sformatf("%0d", dut.error_code));
+            late_done_after_error("TESTK", "ENABLE_WAIT", E_ENABLE_TIMEOUT);
 
             // ---- K1/K2/K3 on SEQ_READ_GOLDEN_WAIT ----
             arm_wait_state("TESTK", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
@@ -809,16 +953,8 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.seq_state));
 
             arm_wait_state("TESTK", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
-            fast_forward_to_timeout();
-            set_stall(1'b0);
-            repeat (3) @(posedge clk);
-            #1;
-            check("TESTK", "READ_GOLDEN_WAIT: late done does NOT leave SEQ_ERROR",
-                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
-                  $sformatf("%0d", dut.seq_state));
-            check("TESTK", "READ_GOLDEN_WAIT: late done keeps error_code 2",
-                  dut.error_code === E_READ_TIMEOUT, "2",
-                  $sformatf("%0d", dut.error_code));
+            inject_counter_to_limit_and_timeout();
+            late_done_after_error("TESTK", "READ_GOLDEN_WAIT", E_READ_TIMEOUT);
 
             // ---- K1/K2/K3 on SEQ_VERIFY_READ_WAIT ----
             arm_wait_state("TESTK", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
@@ -834,16 +970,8 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.seq_state));
 
             arm_wait_state("TESTK", S_VERIFY_READ_WAIT, "SEQ_VERIFY_READ_WAIT");
-            fast_forward_to_timeout();
-            set_stall(1'b0);
-            repeat (3) @(posedge clk);
-            #1;
-            check("TESTK", "VERIFY_READ_WAIT: late done does NOT leave SEQ_ERROR",
-                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
-                  $sformatf("%0d", dut.seq_state));
-            check("TESTK", "VERIFY_READ_WAIT: late done keeps error_code 2",
-                  dut.error_code === E_READ_TIMEOUT, "2",
-                  $sformatf("%0d", dut.error_code));
+            inject_counter_to_limit_and_timeout();
+            late_done_after_error("TESTK", "VERIFY_READ_WAIT", E_READ_TIMEOUT);
 
             // ==============================================
             // TEST L : avl_done and avl_error on the same cycle
@@ -974,8 +1102,8 @@ module tb_iopll_clean_top;
             $display("");
             $display("TEST N2: a later bus error must NOT overwrite the first cause");
             arm_wait_state("TESTN2", S_READ_GOLDEN_WAIT, "SEQ_READ_GOLDEN_WAIT");
-            fast_forward_to_timeout();
-            check("TESTN2", "timeout latched first, error_code = 2",
+            inject_counter_to_limit_and_timeout();
+            check("TESTN2", "injected boundary timeout latched first, error_code = 2",
                   dut.error_code === E_READ_TIMEOUT, "2",
                   $sformatf("%0d", dut.error_code));
             inject_bus_error();
@@ -1062,13 +1190,14 @@ module tb_iopll_clean_top;
             // ==============================================
             $display("");
             $display("TEST H : C0 write never completes");
+            $display("  INJECTED counter boundary, not a natural 4096-cycle count");
             arm_wait_state("TESTH", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
-            fast_forward_to_timeout();
+            inject_counter_to_limit_and_timeout();
 
-            check("TESTH", "error_code = 3 (C0 write timeout)",
+            check("TESTH", "injected boundary: error_code = 3 (C0 write timeout)",
                   dut.error_code === E_WRITE_TIMEOUT, "3",
                   $sformatf("%0d", dut.error_code));
-            check("TESTH", "FSM in SEQ_ERROR",
+            check("TESTH", "injected boundary: FSM in SEQ_ERROR",
                   dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
                   $sformatf("%0d", dut.seq_state));
 
@@ -1077,13 +1206,14 @@ module tb_iopll_clean_top;
             // ==============================================
             $display("");
             $display("TEST I : C0 readback never completes");
+            $display("  INJECTED counter boundary, not a natural 4096-cycle count");
             arm_wait_state("TESTI", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
-            fast_forward_to_timeout();
+            inject_counter_to_limit_and_timeout();
 
-            check("TESTI", "error_code = 4 (C0 readback timeout)",
+            check("TESTI", "injected boundary: error_code = 4 (C0 readback timeout)",
                   dut.error_code === E_READBACK_TIMEOUT, "4",
                   $sformatf("%0d", dut.error_code));
-            check("TESTI", "FSM in SEQ_ERROR",
+            check("TESTI", "injected boundary: FSM in SEQ_ERROR",
                   dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
                   $sformatf("%0d", dut.seq_state));
 
@@ -1123,7 +1253,9 @@ module tb_iopll_clean_top;
             // TEST P : timeout boundary on the write-path states
             // ==============================================
             $display("");
-            $display("TEST P : timeout boundary on SEQ_WRITE_SAME_WAIT and SEQ_READBACK_WAIT");
+            $display("TEST P : PRIORITY BOUNDARY INJECTION on SEQ_WRITE_SAME_WAIT and SEQ_READBACK_WAIT");
+            $display("  timeout_counter is FORCED to the boundary; branch priority only.");
+            $display("  The natural full-length count is covered once, in TEST C (ARM=0).");
 
             arm_wait_state("TESTP", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
             done_at_timeout_value(TIMEOUT_LIMIT - 12'd1);
@@ -1138,16 +1270,8 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.seq_state));
 
             arm_wait_state("TESTP", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
-            fast_forward_to_timeout();
-            set_stall(1'b0);
-            repeat (3) @(posedge clk);
-            #1;
-            check("TESTP", "WRITE_SAME_WAIT: late done does NOT leave SEQ_ERROR",
-                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
-                  $sformatf("%0d", dut.seq_state));
-            check("TESTP", "WRITE_SAME_WAIT: late done keeps error_code 3",
-                  dut.error_code === E_WRITE_TIMEOUT, "3",
-                  $sformatf("%0d", dut.error_code));
+            inject_counter_to_limit_and_timeout();
+            late_done_after_error("TESTP", "WRITE_SAME_WAIT", E_WRITE_TIMEOUT);
 
             arm_wait_state("TESTP", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
             done_at_timeout_value(TIMEOUT_LIMIT - 12'd1);
@@ -1162,16 +1286,8 @@ module tb_iopll_clean_top;
                   $sformatf("%0d", dut.seq_state));
 
             arm_wait_state("TESTP", S_READBACK_WAIT, "SEQ_READBACK_WAIT");
-            fast_forward_to_timeout();
-            set_stall(1'b0);
-            repeat (3) @(posedge clk);
-            #1;
-            check("TESTP", "READBACK_WAIT: late done does NOT leave SEQ_ERROR",
-                  dut.seq_state === S_ERROR, "SEQ_ERROR (14)",
-                  $sformatf("%0d", dut.seq_state));
-            check("TESTP", "READBACK_WAIT: late done keeps error_code 4",
-                  dut.error_code === E_READBACK_TIMEOUT, "4",
-                  $sformatf("%0d", dut.error_code));
+            inject_counter_to_limit_and_timeout();
+            late_done_after_error("TESTP", "READBACK_WAIT", E_READBACK_TIMEOUT);
 
             // ==============================================
             // TEST Q : reset inside the write-path WAIT states
@@ -1252,8 +1368,8 @@ module tb_iopll_clean_top;
             $display("");
             $display("TEST R2: a later bus error must NOT overwrite the first cause");
             arm_wait_state("TESTR2", S_WRITE_SAME_WAIT, "SEQ_WRITE_SAME_WAIT");
-            fast_forward_to_timeout();
-            check("TESTR2", "write timeout latched first, error_code = 3",
+            inject_counter_to_limit_and_timeout();
+            check("TESTR2", "injected boundary write timeout latched first, error_code = 3",
                   dut.error_code === E_WRITE_TIMEOUT, "3",
                   $sformatf("%0d", dut.error_code));
             inject_bus_error();

@@ -35,6 +35,19 @@ module tb_hvio_avl_master;
     // that must hold at the moment it is evaluated.  Failures are
     // recorded with expected, actual, cycle and time, and the run
     // ends in $fatal so the shell sees a non-zero exit status.
+    //
+    // KNOWN LIMITATION - failure COUNT, not failure DETECTION
+    // ------------------------------------------------------------
+    // fail_count is a plain variable incremented from more than one
+    // process.  If two reporters fail at the same simulation time,
+    // the printed total can under-count how many things went wrong.
+    //
+    // This affects the reported number only, never the verdict: any
+    // single failure still leaves fail_count non-zero, still takes
+    // the $fatal path, and still makes vvp exit non-zero.  A failing
+    // run therefore cannot be made to look clean.  Left unrefactored
+    // on purpose; serialising the reporters would buy no verdict
+    // accuracy.
     task automatic check(
         input string  test_name,
         input string  what,
